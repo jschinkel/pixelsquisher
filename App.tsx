@@ -155,18 +155,79 @@ const APP_SIZE_MB = 0;
 
 
 
-// Intro: a single solid green screen that holds briefly, then dissolves on the
-// UI thread. One colour, one fade, no varying blocks.
-const IntroDissolve = () => {
+const S_W = Dimensions.get('window').width;
+const S_H = Dimensions.get('window').height;
+const COLS = 6;
+const PIXEL_SIZE = Math.ceil(S_W / COLS) + 1;
+const ROWS = Math.ceil(S_H / PIXEL_SIZE) + 1;
+const TOTAL = COLS * ROWS;
+const INTRO_GREEN = '#0ad86d';
+
+// Small-screen scaling. Tiny phones (Jelly-class, ~3" / <360dp short edge) were
+// cramped, especially the compression modal where header text ate the whole
+// sheet. UI === 1 on normal phones (so nothing changes there) and ramps down to
+// ~0.8 on the smallest screens. sc() scales a dimension; fs() scales a font but
+// never below a readable floor.
+const SHORT_EDGE = Math.min(S_W, S_H);
+const UI = Math.max(0.8, Math.min(1, SHORT_EDGE / 360));
+const IS_SMALL = SHORT_EDGE < 340;
+const sc = (n: number) => Math.round(n * UI);
+const fs = (n: number) => Math.max(11, Math.round(n * UI));
+
+// ── Pixel-field Squish button (1.0.3) ──
+// The whole main screen is a flickering white-on-black pixel field. A bright,
+// stable radial core (where the SQUISH VIDEO text sits) stays legible; the
+// flicker lives in the mid/outer pixels and fades to a dim floor at every edge,
+// so the field runs edge to edge. Values tuned in the HTML prototype.
+const FIELD_PX = 64;             // block size (dp)
+const FIELD_GLOW_RADIUS = 0.49;  // bright envelope radius, x screen width
+const FIELD_CORE_RADIUS = 0.39;  // stable (non-flicker) core radius, x screen width
+const FIELD_CORE_BRIGHT = 1.0;   // how solid-white the core holds
+const FIELD_FLICKER = 1.0;       // edge flicker strength
+const FIELD_EDGE_FLOOR = 0.03;   // dim floor so pixels carry to every edge
+const FIELD_SPEED = 0.4;         // flicker speed (lower = slower)
+const FIELD_COLS = Math.ceil(S_W / FIELD_PX);
+const FIELD_ROWS = Math.ceil(S_H / FIELD_PX);
+const FIELD_TOTAL = FIELD_COLS * FIELD_ROWS;
+// Vertical stretch keeps the blob from reading as a small circle on a tall
+// screen (matches the prototype's default, non-letterboxed look).
+const FIELD_Y_STRETCH = Math.min(1.9, (S_H / S_W) * 0.9 + 0.55);
+const fieldSmoothstep = (a: number, b: number, x: number) => {
+  const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+// Per-pixel geometry, computed once (screen size is fixed in portrait).
+const FIELD_CELLS = Array.from({ length: FIELD_TOTAL }, (_, i) => {
+  const col = i % FIELD_COLS;
+  const row = Math.floor(i / FIELD_COLS);
+  const left = col * FIELD_PX;
+  const top = row * FIELD_PX;
+  const ddx = left + FIELD_PX / 2 - S_W / 2;
+  const ddy = (top + FIELD_PX / 2 - S_H / 2) / FIELD_Y_STRETCH;
+  const dist = Math.sqrt(ddx * ddx + ddy * ddy);
+  const env = Math.max(1 - dist / (FIELD_GLOW_RADIUS * S_W), FIELD_EDGE_FLOOR);
+  const coreMask = Math.max(0, 1 - dist / (FIELD_CORE_RADIUS * S_W));
+  const stable = fieldSmoothstep(0.15, 0.9, coreMask);
+  return { left, top, env, amp: FIELD_FLICKER * (1 - stable), base: stable * FIELD_CORE_BRIGHT };
+});
+
+// Intro pixel: holds briefly, then dissolves on the UI thread. Every pixel is
+// the same green; only the dissolve timing is staggered, so it reads as a
+// pixelated fade in one colour, not varying blocks.
+const DissolvePixel = () => {
   const op = useSharedValue(1);
   React.useEffect(() => {
     op.value = withDelay(
-      380,
-      withTiming(0, { duration: 520, easing: REasing.out(REasing.ease) })
+      380 + Math.random() * 400,
+      withTiming(0, { duration: 80 + Math.random() * 180, easing: REasing.out(REasing.ease) })
     );
   }, []);
   const st = useAnimatedStyle(() => ({ opacity: op.value }));
-  return <Animated_R.View style={[styles.introDissolve, st]} pointerEvents="none" />;
+  return (
+    <Animated_R.View
+      style={[{ width: PIXEL_SIZE, height: PIXEL_SIZE, backgroundColor: INTRO_GREEN }, st]}
+    />
+  );
 };
 
 // Gentle opacity pulse for the compressing skeleton entry
@@ -186,13 +247,28 @@ const SkeletonPulse = ({ children }: { children: React.ReactNode }) => {
   return <Animated_R.View style={st}>{children}</Animated_R.View>;
 };
 
-const GlowPixel = ({ sv, maxOpacity }: { sv: import('react-native-reanimated').SharedValue<number>, maxOpacity: number }) => {
-  const animStyle = useAnimatedStyle(() => ({
-    opacity: sv.value * maxOpacity,
-  }));
-  return <Animated_R.View style={[glowPixelStyle, animStyle]} />;
+// One block of the Squish field. sv flickers 0..1; the cell's precomputed env/amp/
+// base turn that into a radial, legible-core opacity. flare brightens on press.
+const FieldPixel = ({ sv, flare, cell }: {
+  sv: import('react-native-reanimated').SharedValue<number>,
+  flare: import('react-native-reanimated').SharedValue<number>,
+  cell: { left: number; top: number; env: number; amp: number; base: number },
+}) => {
+  const { left, top, env, amp, base } = cell;
+  const animStyle = useAnimatedStyle(() => {
+    const flick = (1 - amp) + amp * sv.value;
+    const op = Math.max(base, env * flick) + flare.value * 0.7 * env;
+    return { opacity: Math.min(1, op) };
+  });
+  return (
+    <Animated_R.View
+      style={[
+        { position: 'absolute', left, top, width: FIELD_PX, height: FIELD_PX, backgroundColor: '#fff' },
+        animStyle,
+      ]}
+    />
+  );
 };
-const glowPixelStyle = { width: 60, height: 60, backgroundColor: '#fff' as const };
 
 const TvIcon = ({ color = '#888', size = 22 }: { color?: string; size?: number }) => (
   <Svg width={size} height={size} viewBox="0 0 24 24">
@@ -237,29 +313,16 @@ const App = () => {
   const [screen, setScreen] = useState<'main' | 'library' | 'about'>('main');
   const checkmarkScale = useRef(new Animated.Value(0)).current;
   const fadeAnims = useRef<{[key: string]: Animated.Value}>({}).current;
-  const GLOW_COLS = 5;
-  const GLOW_ROWS = 5;
-  const GLOW_TOTAL = GLOW_COLS * GLOW_ROWS;
-  const glowSharedValues = useRef(
-    Array.from({ length: GLOW_TOTAL }, () => makeMutable(Math.random()))
+  // One flicker value per field block, plus a shared flare for the press pulse.
+  const fieldValues = useRef(
+    Array.from({ length: FIELD_TOTAL }, () => makeMutable(Math.random()))
   ).current;
+  const fieldFlare = useRef(makeMutable(0)).current;
   const cancelRequestedRef = useRef(false);
   const compressionIdRef = useRef<string | null>(null);
   const MAX_DURATION_SECONDS = 20 * 60; // 20 minutes
   const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024 * 1024; // 2GB
   const squishScale = useRef(new Animated.Value(1)).current;
-  // Precompute circular distance falloff: 1.0 at center, 0 at edge
-  const glowFalloff = useMemo(() => {
-    const cx = (GLOW_COLS - 1) / 2;
-    const cy = (GLOW_ROWS - 1) / 2;
-    const maxDist = Math.sqrt(cx * cx + cy * cy);
-    return Array.from({ length: GLOW_TOTAL }, (_, i) => {
-      const col = i % GLOW_COLS;
-      const row = Math.floor(i / GLOW_COLS);
-      const dist = Math.sqrt((col - cx) ** 2 + (row - cy) ** 2);
-      return Math.max(0, 1 - dist / maxDist);
-    });
-  }, []);
   const SCREEN_WIDTH = Dimensions.get('window').width;
   const mainSlide = useRef(new Animated.Value(0)).current;
   const librarySlide = useRef(new Animated.Value(SCREEN_WIDTH)).current;
@@ -288,38 +351,37 @@ const App = () => {
     return () => { clearInterval(interval); clearTimeout(introTimer); };
   }, []);
 
-  // Pixel flicker using Reanimated - runs on UI thread
-  const glowFlickerLoop = () =>
+  // Field flicker using Reanimated - runs on UI thread. Slower when FIELD_SPEED is lower.
+  const fieldFlickerLoop = () =>
     withRepeat(
       withSequence(
-        withTiming(Math.random(), { duration: 700 + Math.random() * 1600, easing: REasing.inOut(REasing.ease) }),
-        withTiming(Math.random(), { duration: 700 + Math.random() * 1600, easing: REasing.inOut(REasing.ease) }),
+        withTiming(Math.random(), { duration: (700 + Math.random() * 1600) / FIELD_SPEED, easing: REasing.inOut(REasing.ease) }),
+        withTiming(Math.random(), { duration: (700 + Math.random() * 1600) / FIELD_SPEED, easing: REasing.inOut(REasing.ease) }),
       ),
       -1,
       false
     );
 
   React.useEffect(() => {
-    glowSharedValues.forEach((sv, i) => {
-      sv.value = withDelay(i * 40 + Math.random() * 300, glowFlickerLoop());
+    fieldValues.forEach((sv, i) => {
+      sv.value = withDelay(i * 25 + Math.random() * 300, fieldFlickerLoop());
     });
   }, []);
 
   const onSquishPressIn = () => {
     Vibration.vibrate(15);
+    // Subtle press on the text only; the field stays full-screen.
     Animated.timing(squishScale, {
-      toValue: 0.88,
+      toValue: 0.97,
       duration: 120,
       easing: Easing.out(Easing.ease),
       useNativeDriver: false,
     }).start();
-    // Flare bright, then hand back to the endless flicker loop
-    glowSharedValues.forEach(sv => {
-      sv.value = withSequence(
-        withTiming(0.7 + Math.random() * 0.3, { duration: 100 + Math.random() * 80 }),
-        glowFlickerLoop()
-      );
-    });
+    // One bright flare pulse across the whole field, then let the flicker carry on.
+    fieldFlare.value = withSequence(
+      withTiming(1, { duration: 70 }),
+      withTiming(0, { duration: 460, easing: REasing.out(REasing.ease) })
+    );
   };
 
   const onSquishPressOut = () => {
@@ -1065,33 +1127,33 @@ const App = () => {
         ]}
         pointerEvents={screen === 'main' ? 'auto' : 'none'}
       >
-        <View style={styles.header}>
+        {/* Full-screen pixel field IS the squish button */}
+        <Pressable
+          style={styles.fieldPressable}
+          onPress={selectAndCompressVideo}
+          onPressIn={onSquishPressIn}
+          onPressOut={onSquishPressOut}
+        >
+          <View style={styles.fieldGrid} pointerEvents="none">
+            {fieldValues.map((sv, i) => (
+              <FieldPixel key={i} sv={sv} flare={fieldFlare} cell={FIELD_CELLS[i]} />
+            ))}
+          </View>
+          <Animated.View
+            style={[styles.fieldLabelWrap, { transform: [{ scale: squishScale }] }]}
+            pointerEvents="none"
+          >
+            <Text style={styles.squishButtonText}>{`SQUISH\nVIDEO`}</Text>
+          </Animated.View>
+        </Pressable>
+
+        {/* Title overlaid on top; non-interactive so taps fall through to the field */}
+        <View style={[styles.header, styles.mainHeaderOverlay]} pointerEvents="none">
           <Text style={styles.title}>PIXEL SQUISHER</Text>
         </View>
 
-        <View style={styles.mainCenter}>
-          {/* Pixel flicker glow - Reanimated, runs on UI thread */}
-          <View style={styles.glowPixelGrid} pointerEvents="none">
-            {glowSharedValues.map((sv, i) => (
-              <GlowPixel key={i} sv={sv} maxOpacity={glowFalloff[i] * 0.35} />
-            ))}
-          </View>
-
-          {/* OLD glow rings removed -- see comment at bottom of file to revert */}
-          <Pressable
-              onPress={selectAndCompressVideo}
-              onPressIn={onSquishPressIn}
-              onPressOut={onSquishPressOut}
-            >
-              <Animated.View style={{ transform: [{ scale: squishScale }] }}>
-                <View style={styles.squishButton}>
-                  <Text style={styles.squishButtonText}>{`SQUISH\nVIDEO`}</Text>
-                </View>
-              </Animated.View>
-            </Pressable>
-        </View>
-
-        <View style={styles.mainNavRow}>
+        {/* Nav overlaid at the bottom; box-none so only the buttons catch taps */}
+        <View style={[styles.mainNavRow, styles.mainNavOverlay]} pointerEvents="box-none">
           <TouchableOpacity
             style={styles.navButton}
             onPress={navigateToAbout}
@@ -1624,7 +1686,7 @@ const App = () => {
         <ScrollView style={styles.aboutScroll} showsVerticalScrollIndicator={false}>
           <Text style={styles.aboutSection}>PIXEL SQUISHER</Text>
           <Text style={styles.aboutText}>
-            {'Version 1.0.1\nA Small File Media Society project\n\nPixel Squisher is a free alternative to typical compression apps, built to help anyone quickly compress video to or below the Small File standard (1.44 MB/min), entirely on-device. No data centers, no edge servers, no internet required. Compress locally and submit your favourite clips directly to Small File TV.'
+            {'Version 1.0.3\nA Small File Media Society project\n\nPixel Squisher is a free alternative to typical compression apps, built to help anyone quickly compress video to or below the Small File standard (1.44 MB/min), entirely on-device. No data centers, no edge servers, no internet required. Compress locally and submit your favourite clips directly to Small File TV.'
               + (APP_SIZE_MB > 0 ? `\n\nThe entire app is under ${APP_SIZE_MB} MB. Smaller than ten seconds of 4K video.` : '')
               + (totalSaved > 0 ? `\n\nYour squishes have saved ${formatSize(totalSaved)} of data so far.` : '')}
           </Text>
@@ -1671,7 +1733,13 @@ const App = () => {
       </Animated.View>
 
       {/* ── INTRO DISSOLVE OVERLAY ── */}
-      {!pixelsDone && <IntroDissolve />}
+      {!pixelsDone && (
+        <View style={styles.pixelGrid} pointerEvents="none">
+          {Array.from({ length: TOTAL }, (_, i) => (
+            <DissolvePixel key={i} />
+          ))}
+        </View>
+      )}
 
       {/* ── PREPARING / SAVING OVERLAY ── */}
       {(selecting || savingToGallery) && (
@@ -1688,14 +1756,16 @@ const App = () => {
 
 const styles = StyleSheet.create({
   // ── Shared ──
-  introDissolve: {
+  pixelGrid: {
     position: 'absolute',
     top: 0,
     left: 0,
-    right: 0,
-    bottom: 0,
-    backgroundColor: '#0ad86d',
+    width: S_W + PIXEL_SIZE,
+    height: S_H + PIXEL_SIZE,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
     zIndex: 999,
+    overflow: 'hidden',
   },
   statusOverlay: {
     position: 'absolute',
@@ -1729,65 +1799,67 @@ const styles = StyleSheet.create({
     flexDirection: 'column',
   },
   header: {
-    paddingTop: Platform.OS === 'ios' ? 70 : 52,
-    paddingBottom: 16,
+    paddingTop: Platform.OS === 'ios' ? 70 : sc(48),
+    paddingBottom: sc(14),
     alignItems: 'center',
   },
   title: {
-    fontSize: 32,
+    fontSize: fs(32),
     fontWeight: '400',
     color: '#0ad86d',
     letterSpacing: 2,
     fontFamily: 'Redaction50-Regular',
     textAlign: 'center',
   },
-  mainCenter: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  squishButton: {
-    width: 220,
-    height: 220,
-    borderRadius: 110,
-    backgroundColor: '#fff',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  glowPixelGrid: {
+  fieldPressable: {
     position: 'absolute',
-    width: 300,
-    height: 300,
-    flexDirection: 'row',
-    flexWrap: 'wrap',
+    top: 0, left: 0, right: 0, bottom: 0,
   },
-
+  fieldGrid: {
+    position: 'absolute',
+    top: 0, left: 0, right: 0, bottom: 0,
+    overflow: 'hidden',
+  },
+  fieldLabelWrap: {
+    position: 'absolute',
+    top: 0, left: 0, right: 0, bottom: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mainHeaderOverlay: {
+    position: 'absolute',
+    top: 0, left: 0, right: 0,
+  },
+  mainNavOverlay: {
+    position: 'absolute',
+    bottom: 0, left: 0, right: 0,
+  },
   squishButtonText: {
     color: '#000',
-    fontSize: 28,
+    fontSize: fs(34),
     fontWeight: '400',
     letterSpacing: 2,
     fontFamily: 'Redaction50-Regular',
     textAlign: 'center',
-    lineHeight: 36,
+    lineHeight: fs(42),
   },
   mainNavRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    paddingHorizontal: 32,
-    paddingBottom: 40,
-    paddingTop: 16,
+    paddingHorizontal: sc(32),
+    paddingBottom: sc(34),
+    paddingTop: sc(16),
   },
   navButton: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
+    width: sc(52),
+    height: sc(52),
+    borderRadius: sc(26),
     backgroundColor: '#0ad86d',
     alignItems: 'center',
     justifyContent: 'center',
   },
   navButtonText: {
-    fontSize: 20,
+    fontSize: fs(20),
     fontWeight: 'bold',
     color: '#000',
   },
@@ -1801,7 +1873,7 @@ const styles = StyleSheet.create({
   },
   aboutScroll: {
     flex: 1,
-    paddingHorizontal: 24,
+    paddingHorizontal: sc(20),
   },
   aboutLink: {
     fontSize: 14,
@@ -1820,26 +1892,26 @@ const styles = StyleSheet.create({
     flexDirection: 'column',
   },
   shareButton: {
-    marginTop: Platform.OS === 'ios' ? 54 : 36,
+    marginTop: Platform.OS === 'ios' ? 54 : sc(34),
     overflow: 'hidden',
   },
   shareButtonGradient: {
     flexDirection: 'row',
-    paddingVertical: 18,
-    paddingHorizontal: 24,
+    paddingVertical: sc(16),
+    paddingHorizontal: sc(22),
     alignItems: 'center',
     justifyContent: 'center',
   },
   shareButtonText: {
-    fontSize: 15,
+    fontSize: fs(15),
     fontWeight: '600',
     color: '#000',
     letterSpacing: 1,
   },
   selectionHeader: {
-    paddingHorizontal: 24,
-    paddingTop: Platform.OS === 'ios' ? 70 : 52,
-    paddingBottom: 16,
+    paddingHorizontal: sc(20),
+    paddingTop: Platform.OS === 'ios' ? 70 : sc(44),
+    paddingBottom: sc(14),
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -1879,15 +1951,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 24,
-    paddingVertical: 16,
-    paddingBottom: 28,
+    paddingHorizontal: sc(20),
+    paddingVertical: sc(14),
+    paddingBottom: sc(24),
     borderTopWidth: 1,
     borderTopColor: '#111',
   },
   backButton: {
-    height: 46,
-    paddingHorizontal: 16,
+    height: sc(44),
+    paddingHorizontal: sc(16),
     borderWidth: 1,
     borderColor: '#444',
     borderRadius: 8,
@@ -1896,23 +1968,23 @@ const styles = StyleSheet.create({
   },
   backButtonText: {
     color: '#888',
-    fontSize: 14,
+    fontSize: fs(14),
     fontWeight: '400',
-    lineHeight: 18,
+    lineHeight: fs(18),
     includeFontPadding: false,
     textAlignVertical: 'center',
   },
   cancelCompressionButton: {
     backgroundColor: '#c0392b',
-    height: 46,
-    paddingHorizontal: 24,
+    height: sc(44),
+    paddingHorizontal: sc(22),
     borderRadius: 8,
     alignItems: 'center',
     justifyContent: 'center',
   },
   cancelCompressionText: {
     color: '#fff',
-    fontSize: 15,
+    fontSize: fs(15),
     fontWeight: '400',
     letterSpacing: 1,
     fontFamily: 'Redaction50-Regular',
@@ -1932,15 +2004,15 @@ const styles = StyleSheet.create({
   },
   squishButtonSmall: {
     backgroundColor: '#fff',
-    height: 46,
-    paddingHorizontal: 24,
+    height: sc(44),
+    paddingHorizontal: sc(22),
     borderRadius: 8,
     alignItems: 'center',
     justifyContent: 'center',
   },
   squishButtonSmallText: {
     color: '#000',
-    fontSize: 15,
+    fontSize: fs(15),
     fontWeight: '400',
     letterSpacing: 1,
     fontFamily: 'Redaction50-Regular',
@@ -2004,8 +2076,8 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   videoListContent: {
-    padding: 24,
-    paddingBottom: 16,
+    padding: sc(20),
+    paddingBottom: sc(16),
   },
   sectionTitle: {
     fontSize: 12,
@@ -2056,10 +2128,10 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   thumbnail: {
-    width: 80,
-    height: 80,
+    width: sc(72),
+    height: sc(72),
     backgroundColor: '#222',
-    marginRight: 12,
+    marginRight: sc(12),
     borderRadius: 4,
   },
   videoMetadata: {
@@ -2166,17 +2238,18 @@ const styles = StyleSheet.create({
     backgroundColor: '#111',
     borderWidth: 1,
     borderColor: '#0ad86d',
-    minWidth: 250,
+    minWidth: sc(230),
+    maxWidth: '86%',
   },
   contextOption: {
-    paddingVertical: 16,
-    paddingHorizontal: 24,
+    paddingVertical: sc(14),
+    paddingHorizontal: sc(22),
     borderBottomWidth: 1,
     borderBottomColor: '#222',
   },
   contextText: {
     color: '#fff',
-    fontSize: 16,
+    fontSize: fs(16),
     fontWeight: '300',
   },
   contextDelete: {
@@ -2196,28 +2269,28 @@ const styles = StyleSheet.create({
     bottom: 0,
     backgroundColor: 'rgba(0,0,0,0.95)',
     justifyContent: 'center',
-    padding: 24,
+    padding: sc(20),
   },
   modalContent: {
     backgroundColor: '#111',
     borderWidth: 1,
     borderColor: '#0ad86d',
-    padding: 24,
-    maxHeight: '90%',
+    padding: sc(20),
+    maxHeight: IS_SMALL ? '96%' : '90%',
   },
   modalTitle: {
-    fontSize: 24,
+    fontSize: fs(24),
     fontWeight: '400',
-    marginBottom: 16,
+    marginBottom: sc(14),
     color: '#0ad86d',
     letterSpacing: 1,
     fontFamily: 'Redaction50-Regular',
   },
   modalDescription: {
-    fontSize: 14,
+    fontSize: fs(14),
     color: '#999',
-    marginBottom: 24,
-    lineHeight: 22,
+    marginBottom: sc(18),
+    lineHeight: fs(20),
     fontWeight: '300',
   },
   customEntry: {
@@ -2226,35 +2299,35 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   customEntryName: {
-    fontSize: 18,
+    fontSize: fs(18),
     color: '#0ad86d',
     fontWeight: '400',
-    marginBottom: 4,
+    marginBottom: sc(4),
     letterSpacing: 1,
     fontFamily: 'Redaction50-Regular',
   },
   customPreviewName: {
-    fontSize: 22,
+    fontSize: fs(22),
     color: '#0ad86d',
     fontFamily: 'Redaction50-Regular',
     letterSpacing: 1,
-    marginBottom: 20,
+    marginBottom: sc(16),
   },
   knobLabel: {
-    fontSize: 11,
+    fontSize: fs(11),
     color: '#888',
     textTransform: 'lowercase',
     letterSpacing: 1,
-    marginTop: 16,
-    marginBottom: 8,
+    marginTop: sc(14),
+    marginBottom: sc(8),
   },
   knobLabelMuted: {
-    fontSize: 11,
+    fontSize: fs(11),
     color: '#444',
     textTransform: 'lowercase',
     letterSpacing: 1,
-    marginTop: 16,
-    marginBottom: 8,
+    marginTop: sc(14),
+    marginBottom: sc(8),
   },
   knobRow: {
     flexDirection: 'row',
@@ -2262,8 +2335,8 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
   },
   knobChip: {
-    paddingVertical: 10,
-    paddingHorizontal: 16,
+    paddingVertical: sc(10),
+    paddingHorizontal: sc(16),
     borderWidth: 1,
     borderColor: '#333',
     borderRadius: 8,
@@ -2292,30 +2365,30 @@ const styles = StyleSheet.create({
   },
   customRunButton: {
     backgroundColor: '#fff',
-    paddingVertical: 16,
+    paddingVertical: sc(15),
     borderRadius: 8,
     alignItems: 'center',
-    marginTop: 28,
+    marginTop: sc(22),
   },
   customRunText: {
     color: '#000',
-    fontSize: 20,
+    fontSize: fs(20),
     letterSpacing: 2,
     fontFamily: 'Redaction50-Regular',
   },
   modeOption: {
-    paddingVertical: 16,
+    paddingVertical: sc(13),
     borderBottomWidth: 1,
     borderBottomColor: '#222',
   },
   modeName: {
-    fontSize: 18,
+    fontSize: fs(18),
     color: '#fff',
     fontWeight: '300',
-    marginBottom: 4,
+    marginBottom: sc(3),
   },
   modeDescription: {
-    fontSize: 13,
+    fontSize: fs(13),
     color: '#999',
     fontWeight: '300',
   },
@@ -2323,11 +2396,11 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#333',
     borderRadius: 0,
-    padding: 14,
-    fontSize: 15,
+    padding: sc(13),
+    fontSize: fs(15),
     backgroundColor: '#000',
     color: '#fff',
-    marginBottom: 12,
+    marginBottom: sc(12),
     fontWeight: '300',
   },
   textArea: {
@@ -2360,7 +2433,7 @@ const styles = StyleSheet.create({
   },
   modalButton: {
     flex: 1,
-    paddingVertical: 14,
+    paddingVertical: sc(13),
     borderWidth: 1,
     borderColor: '#0ad86d',
     alignItems: 'center',
@@ -2376,15 +2449,15 @@ const styles = StyleSheet.create({
   },
   modalCancelButton: {
     width: '100%',
-    paddingVertical: 16,
+    paddingVertical: sc(14),
     borderWidth: 1,
     borderColor: '#0ad86d',
     backgroundColor: '#111',
     alignItems: 'center',
-    marginTop: 12,
+    marginTop: sc(10),
   },
   modalCancelButtonText: {
-    fontSize: 16,
+    fontSize: fs(16),
     fontWeight: '600',
     color: '#0ad86d',
     letterSpacing: 1,
@@ -2417,21 +2490,21 @@ const styles = StyleSheet.create({
   },
   consentText: {
     flex: 1,
-    fontSize: 13,
+    fontSize: fs(13),
     color: '#aaa',
-    lineHeight: 20,
+    lineHeight: fs(19),
   },
   aboutSection: {
-    fontSize: 16,
+    fontSize: fs(16),
     fontWeight: '600',
     color: '#0ad86d',
-    marginTop: 20,
-    marginBottom: 8,
+    marginTop: sc(18),
+    marginBottom: sc(8),
   },
   aboutText: {
-    fontSize: 14,
+    fontSize: fs(14),
     color: '#ccc',
-    lineHeight: 22,
+    lineHeight: fs(21),
     fontWeight: '300',
   },
 });
