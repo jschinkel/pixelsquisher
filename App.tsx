@@ -19,6 +19,7 @@ import {
   Animated,
   Easing,
   Image,
+  StatusBar,
 } from 'react-native';
 import { launchImageLibrary } from 'react-native-image-picker';
 import { Video } from 'react-native-compressor';
@@ -174,24 +175,32 @@ const IS_SMALL = SHORT_EDGE < 340;
 const sc = (n: number) => Math.round(n * UI);
 const fs = (n: number) => Math.max(11, Math.round(n * UI));
 
+// Real status-bar height, so top bars clear the clock/battery and any camera
+// cutout on phones that draw under a translucent status bar (e.g. Pixel).
+const STATUS_BAR = Platform.OS === 'android' ? (StatusBar.currentHeight || 24) : 44;
+
 // ── Pixel-field Squish button (1.0.3) ──
 // The whole main screen is a flickering white-on-black pixel field. A bright,
 // stable radial core (where the SQUISH VIDEO text sits) stays legible; the
 // flicker lives in the mid/outer pixels and fades to a dim floor at every edge,
 // so the field runs edge to edge. Values tuned in the HTML prototype.
 const FIELD_PX = 64;             // block size (dp)
-const FIELD_GLOW_RADIUS = 0.49;  // bright envelope radius, x screen width
-const FIELD_CORE_RADIUS = 0.39;  // stable (non-flicker) core radius, x screen width
-const FIELD_CORE_BRIGHT = 1.0;   // how solid-white the core holds
-const FIELD_FLICKER = 1.0;       // edge flicker strength
-const FIELD_EDGE_FLOOR = 0.03;   // dim floor so pixels carry to every edge
+// INVERTED field (1.0.3, Dec 2026): a DARK pool in the centre so the green text
+// reads, with the bright flickering pixels forming a halo around it and easing
+// back down toward the screen edges (keeps the nav buttons + clock legible).
+// Three knobs to tune the look:
+const FIELD_DARK_RADIUS = 0.40;  // radius of the dark central text pool, x screen width
+const FIELD_RING_RADIUS = 0.55;  // radius where the bright halo peaks, x screen width
+const FIELD_EDGE_FADE = 0.45;    // how fast brightness eases down past the halo (smaller = darker edges)
+const FIELD_FLICKER = 1.0;       // flicker strength in the halo
+const FIELD_EDGE_FLOOR = 0.03;   // dim floor so faint pixels still reach every edge
 const FIELD_SPEED = 0.4;         // flicker speed (lower = slower)
 const FIELD_COLS = Math.ceil(S_W / FIELD_PX);
 const FIELD_ROWS = Math.ceil(S_H / FIELD_PX);
 const FIELD_TOTAL = FIELD_COLS * FIELD_ROWS;
-// Vertical stretch keeps the blob from reading as a small circle on a tall
-// screen (matches the prototype's default, non-letterboxed look).
-const FIELD_Y_STRETCH = Math.min(1.9, (S_H / S_W) * 0.9 + 0.55);
+// Mild vertical stretch so the dark pool suits the two-line label without
+// pushing the bright halo down over the nav buttons.
+const FIELD_Y_STRETCH = 1.25;
 const fieldSmoothstep = (a: number, b: number, x: number) => {
   const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
   return t * t * (3 - 2 * t);
@@ -205,10 +214,14 @@ const FIELD_CELLS = Array.from({ length: FIELD_TOTAL }, (_, i) => {
   const ddx = left + FIELD_PX / 2 - S_W / 2;
   const ddy = (top + FIELD_PX / 2 - S_H / 2) / FIELD_Y_STRETCH;
   const dist = Math.sqrt(ddx * ddx + ddy * ddy);
-  const env = Math.max(1 - dist / (FIELD_GLOW_RADIUS * S_W), FIELD_EDGE_FLOOR);
-  const coreMask = Math.max(0, 1 - dist / (FIELD_CORE_RADIUS * S_W));
-  const stable = fieldSmoothstep(0.15, 0.9, coreMask);
-  return { left, top, env, amp: FIELD_FLICKER * (1 - stable), base: stable * FIELD_CORE_BRIGHT };
+  const peak = FIELD_RING_RADIUS * S_W;
+  // Brightness: dark at the centre, rising to the halo peak, easing back down past it.
+  let env = dist <= peak ? dist / peak : 1 - (dist - peak) / (peak * FIELD_EDGE_FADE);
+  env = Math.max(FIELD_EDGE_FLOOR, Math.min(1, env));
+  // Carve a dark, flicker-free pool in the centre so the green text stays legible.
+  const hole = 1 - fieldSmoothstep(FIELD_DARK_RADIUS * S_W * 0.55, FIELD_DARK_RADIUS * S_W, dist);
+  env = env * (1 - hole);
+  return { left, top, env, amp: FIELD_FLICKER * (1 - hole), base: 0 };
 });
 
 // Intro pixel: holds briefly, then dissolves on the UI thread. Every pixel is
@@ -217,9 +230,11 @@ const FIELD_CELLS = Array.from({ length: FIELD_TOTAL }, (_, i) => {
 const DissolvePixel = () => {
   const op = useSharedValue(1);
   React.useEffect(() => {
+    // Snap off (no fade): hold, then cut from 1 to 0 instantly at a staggered time,
+    // so the grid disappears pixel by pixel rather than dimming.
     op.value = withDelay(
-      380 + Math.random() * 400,
-      withTiming(0, { duration: 80 + Math.random() * 180, easing: REasing.out(REasing.ease) })
+      380 + Math.random() * 450,
+      withTiming(0, { duration: 0 })
     );
   }, []);
   const st = useAnimatedStyle(() => ({ opacity: op.value }));
@@ -941,7 +956,7 @@ const App = () => {
         album: 'Pixel Squisher',
       });
       setSavingToGallery(false);
-      Alert.alert('Saved', 'Video saved to the Pixel Squisher album in your gallery.');
+      Alert.alert('Saved', 'Video saved to your gallery.');
     } catch (error) {
       setSavingToGallery(false);
       Alert.alert('Error', 'Failed to save video to gallery');
@@ -1143,14 +1158,10 @@ const App = () => {
             style={[styles.fieldLabelWrap, { transform: [{ scale: squishScale }] }]}
             pointerEvents="none"
           >
+            <Text style={styles.squishTapTo}>tap to</Text>
             <Text style={styles.squishButtonText}>{`SQUISH\nVIDEO`}</Text>
           </Animated.View>
         </Pressable>
-
-        {/* Title overlaid on top; non-interactive so taps fall through to the field */}
-        <View style={[styles.header, styles.mainHeaderOverlay]} pointerEvents="none">
-          <Text style={styles.title}>PIXEL SQUISHER</Text>
-        </View>
 
         {/* Nav overlaid at the bottom; box-none so only the buttons catch taps */}
         <View style={[styles.mainNavRow, styles.mainNavOverlay]} pointerEvents="box-none">
@@ -1680,13 +1691,12 @@ const App = () => {
         pointerEvents={screen === 'about' ? 'auto' : 'none'}
       >
         <View style={styles.header}>
-          <Text style={styles.title}>ABOUT</Text>
+          <Text style={styles.title}>PIXEL SQUISHER</Text>
         </View>
 
         <ScrollView style={styles.aboutScroll} showsVerticalScrollIndicator={false}>
-          <Text style={styles.aboutSection}>PIXEL SQUISHER</Text>
           <Text style={styles.aboutText}>
-            {'Version 1.0.3\nA Small File Media Society project\n\nPixel Squisher is a free alternative to typical compression apps, built to help anyone quickly compress video to or below the Small File standard (1.44 MB/min), entirely on-device. No data centers, no edge servers, no internet required. Compress locally and submit your favourite clips directly to Small File TV.'
+            {'A Small File Media Society project\n\nPixel Squisher is a free alternative to typical compression apps, built to help anyone quickly compress video to or below the Small File standard (1.44 MB/min), entirely on-device. No data centers, no edge servers, no internet required. Compress locally and submit your favourite clips directly to Small File TV.'
               + (APP_SIZE_MB > 0 ? `\n\nThe entire app is under ${APP_SIZE_MB} MB. Smaller than ten seconds of 4K video.` : '')
               + (totalSaved > 0 ? `\n\nYour squishes have saved ${formatSize(totalSaved)} of data so far.` : '')}
           </Text>
@@ -1719,6 +1729,15 @@ const App = () => {
             on unceded territory of the Sḵwx̱wú7mesh (Squamish), Stó:lō, Səl̰ílwətaʔ/Selilwitulh 
             {'(Tsleil-Waututh) and xʷməθkʷəy̱əm (Musqueam) nations.\n\nSupported by: Canada Council for the Arts, BC Arts Council, Social Sciences and Humanities Research Council of Canada, SFU School for the Contemporary Arts.'}
           </Text>
+
+          <View style={styles.aboutFooter}>
+            <Image
+              source={require('./assets/roach_sign.png')}
+              style={styles.aboutRoach}
+              resizeMode="contain"
+            />
+            <Text style={styles.aboutMeta}>Pixel Squisher v1.0.3</Text>
+          </View>
         </ScrollView>
 
         <View style={[styles.libraryBottomBar, { justifyContent: 'flex-end' }]}>
@@ -1799,7 +1818,7 @@ const styles = StyleSheet.create({
     flexDirection: 'column',
   },
   header: {
-    paddingTop: Platform.OS === 'ios' ? 70 : sc(48),
+    paddingTop: STATUS_BAR + sc(14),
     paddingBottom: sc(14),
     alignItems: 'center',
   },
@@ -1826,22 +1845,32 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  mainHeaderOverlay: {
-    position: 'absolute',
-    top: 0, left: 0, right: 0,
-  },
   mainNavOverlay: {
     position: 'absolute',
     bottom: 0, left: 0, right: 0,
   },
+  squishTapTo: {
+    color: '#0ad86d',
+    fontSize: fs(17),
+    letterSpacing: 2,
+    fontFamily: 'Redaction50-Regular',
+    textAlign: 'center',
+    marginBottom: sc(2),
+    textShadowColor: 'rgba(0,0,0,0.55)',
+    textShadowOffset: { width: 0, height: 0 },
+    textShadowRadius: 6,
+  },
   squishButtonText: {
-    color: '#000',
-    fontSize: fs(34),
+    color: '#0ad86d',
+    fontSize: fs(40),
     fontWeight: '400',
     letterSpacing: 2,
     fontFamily: 'Redaction50-Regular',
     textAlign: 'center',
-    lineHeight: fs(42),
+    lineHeight: fs(48),
+    textShadowColor: 'rgba(0,0,0,0.55)',
+    textShadowOffset: { width: 0, height: 0 },
+    textShadowRadius: 7,
   },
   mainNavRow: {
     flexDirection: 'row',
@@ -1885,6 +1914,23 @@ const styles = StyleSheet.create({
   aboutLast: {
     marginBottom: 32,
   },
+  aboutFooter: {
+    alignItems: 'center',
+    marginTop: sc(8),
+    marginBottom: sc(28),
+  },
+  aboutRoach: {
+    width: sc(150),
+    height: sc(142),
+    opacity: 0.95,
+  },
+  aboutMeta: {
+    marginTop: sc(10),
+    fontSize: fs(11),
+    letterSpacing: 1,
+    color: '#555',
+    textTransform: 'lowercase',
+  },
   screenLibrary: {
     position: 'absolute',
     top: 0, left: 0, right: 0, bottom: 0,
@@ -1892,7 +1938,7 @@ const styles = StyleSheet.create({
     flexDirection: 'column',
   },
   shareButton: {
-    marginTop: Platform.OS === 'ios' ? 54 : sc(34),
+    marginTop: STATUS_BAR + sc(10),
     overflow: 'hidden',
   },
   shareButtonGradient: {
@@ -1910,7 +1956,7 @@ const styles = StyleSheet.create({
   },
   selectionHeader: {
     paddingHorizontal: sc(20),
-    paddingTop: Platform.OS === 'ios' ? 70 : sc(44),
+    paddingTop: STATUS_BAR + sc(18),
     paddingBottom: sc(14),
     flexDirection: 'row',
     alignItems: 'center',
